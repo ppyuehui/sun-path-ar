@@ -70,12 +70,16 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
     private SensorManager sensorManager;
     private Sensor rotationSensor;
     private Sensor gameRotationSensor;
+    private Sensor gyroscopeSensor;
     private final ArrayDeque<OrientationSample> orientationSamples = new ArrayDeque<>();
     private float[] latestAbsoluteRotation;
     private float[] latestGameRotation;
     private float[] calibrationBaseRotation;
     private float[] gameBaseRotation;
-    private boolean gyroAnchoredCalibration;
+    private boolean gyroAnchoredTracking;
+    private long stableSinceNs;
+    private static final long STABLE_LOCK_DURATION_NS = 700_000_000L;
+    private static final float STABLE_GYRO_THRESHOLD_RAD_S = 0.06f;
     private int compassAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE;
     private LocationManager locationManager;
     private boolean usingFallbackLocation = true;
@@ -130,6 +134,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         rotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
         gameRotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
+        gyroscopeSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
 
         Calendar now = Calendar.getInstance();
@@ -269,21 +274,23 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                     .clear().putBoolean("quaternion", true)
                     .putFloat("qx", correction[0]).putFloat("qy", correction[1])
                     .putFloat("qz", correction[2]).putFloat("qw", correction[3]).apply();
+            stableSinceNs = 0L;
             if (latestGameRotation != null) {
                 calibrationBaseRotation = overlayView.getOrientationMatrix();
                 gameBaseRotation = latestGameRotation.clone();
-                gyroAnchoredCalibration = calibrationBaseRotation != null;
+                gyroAnchoredTracking = calibrationBaseRotation != null;
                 orientationSamples.clear();
             }
             calibrationMode = false;
             calibrationButton.setText("太阳校准");
-            calibrationStatusView.setText(gyroAnchoredCalibration ? "校准：已锁定陀螺仪" : "校准：已保存");
+            calibrationStatusView.setText(gyroAnchoredTracking ? "校准：已锁定陀螺仪" : "校准：已保存");
             updateStatus();
         });
         resetCalibration.setOnClickListener(v -> {
             overlayView.setCorrectionQuaternion(new float[]{0f, 0f, 0f, 1f});
             getSharedPreferences("solar_calibration", MODE_PRIVATE).edit().clear().apply();
-            gyroAnchoredCalibration = false;
+            gyroAnchoredTracking = false;
+            stableSinceNs = 0L;
             calibrationBaseRotation = null;
             gameBaseRotation = null;
             orientationSamples.clear();
@@ -376,7 +383,8 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         latestGameRotation = null;
         calibrationBaseRotation = null;
         gameBaseRotation = null;
-        gyroAnchoredCalibration = false;
+        gyroAnchoredTracking = false;
+        stableSinceNs = 0L;
         latestCameraFrameTimestampNs = 0L;
         syncToNow();
         clockHandler.postDelayed(clockTicker, 1000L);
@@ -388,8 +396,12 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         if (gameRotationSensor != null) {
             sensorManager.registerListener(this, gameRotationSensor, SensorManager.SENSOR_DELAY_FASTEST);
         }
+        if (gyroscopeSensor != null) {
+            sensorManager.registerListener(this, gyroscopeSensor, SensorManager.SENSOR_DELAY_GAME);
+        }
         if (cameraView.isAvailable()) openCamera(cameraView.getSurfaceTexture());
         startLocationUpdates();
+        updateStatus();
     }
 
     @Override
@@ -397,7 +409,8 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         clockHandler.removeCallbacks(clockTicker);
         clockHandler.removeCallbacks(orientationTicker);
         orientationSamples.clear();
-        gyroAnchoredCalibration = false;
+        gyroAnchoredTracking = false;
+        stableSinceNs = 0L;
         calibrationBaseRotation = null;
         gameBaseRotation = null;
         closeCamera();
@@ -582,15 +595,37 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         if (event.sensor.getType() == Sensor.TYPE_ROTATION_VECTOR) {
             SensorManager.getRotationMatrixFromVector(matrix, event.values);
             latestAbsoluteRotation = matrix;
-            if (!gyroAnchoredCalibration) enqueueOrientation(event.timestamp, matrix);
+            if (!gyroAnchoredTracking) enqueueOrientation(event.timestamp, matrix);
         } else if (event.sensor.getType() == Sensor.TYPE_GAME_ROTATION_VECTOR) {
             SensorManager.getRotationMatrixFromVector(matrix, event.values);
             latestGameRotation = matrix;
-            if (gyroAnchoredCalibration && calibrationBaseRotation != null && gameBaseRotation != null) {
+            if (gyroAnchoredTracking && calibrationBaseRotation != null && gameBaseRotation != null) {
                 float[] relative = multiply3x3(transpose3x3(gameBaseRotation), matrix);
                 enqueueOrientation(event.timestamp, multiply3x3(calibrationBaseRotation, relative));
             }
+        } else if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
+            float angularSpeed = (float) Math.sqrt(event.values[0] * event.values[0]
+                    + event.values[1] * event.values[1] + event.values[2] * event.values[2]);
+            if (angularSpeed <= STABLE_GYRO_THRESHOLD_RAD_S) {
+                if (stableSinceNs == 0L) stableSinceNs = event.timestamp;
+                if (!gyroAnchoredTracking && event.timestamp - stableSinceNs >= STABLE_LOCK_DURATION_NS) {
+                    lockCurrentDirectionToGyroscope();
+                }
+            } else {
+                stableSinceNs = 0L;
+            }
         }
+    }
+
+    private void lockCurrentDirectionToGyroscope() {
+        if (latestAbsoluteRotation == null || latestGameRotation == null) return;
+        calibrationBaseRotation = latestAbsoluteRotation.clone();
+        gameBaseRotation = latestGameRotation.clone();
+        gyroAnchoredTracking = true;
+        stableSinceNs = 0L;
+        orientationSamples.clear();
+        overlayView.setOrientation(calibrationBaseRotation);
+        updateStatus();
     }
 
     private void enqueueOrientation(long timestamp, float[] matrix) {
@@ -619,7 +654,13 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         else if (compassAccuracy <= SensorManager.SENSOR_STATUS_ACCURACY_LOW) sensorText = "指南针精度低，请画 8 字校准";
         else if (compassAccuracy == SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM) sensorText = "指南针精度：中";
         else sensorText = "指南针精度：高";
-        statusView.setText("日迹 AR  ·  黄色曲线为太阳轨迹\n" + locationText + "  ·  " + sensorText);
+        String trackingText;
+        if (rotationSensor == null) trackingText = "无法锁定方向";
+        else if (gameRotationSensor == null || gyroscopeSensor == null) trackingText = "实时指南针模式";
+        else if (gyroAnchoredTracking) trackingText = "方向已锁定";
+        else trackingText = "请保持静止，等待锁向";
+        statusView.setText("日迹 AR  ·  黄色曲线为太阳轨迹\n"
+                + locationText + "  ·  " + sensorText + "  ·  " + trackingText);
     }
 
     private int dp(int value) {
