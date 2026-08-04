@@ -77,8 +77,9 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
     private float[] calibrationBaseRotation;
     private float[] gameBaseRotation;
     private boolean gyroAnchoredTracking;
+    private boolean directionLockNeedsRefresh = true;
     private long stableSinceNs;
-    private static final long STABLE_LOCK_DURATION_NS = 700_000_000L;
+    private static final long STABLE_LOCK_DURATION_NS = 1_000_000_000L;
     private static final float STABLE_GYRO_THRESHOLD_RAD_S = 0.06f;
     private int compassAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE;
     private LocationManager locationManager;
@@ -279,6 +280,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                 calibrationBaseRotation = overlayView.getOrientationMatrix();
                 gameBaseRotation = latestGameRotation.clone();
                 gyroAnchoredTracking = calibrationBaseRotation != null;
+                directionLockNeedsRefresh = false;
                 orientationSamples.clear();
             }
             calibrationMode = false;
@@ -290,6 +292,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
             overlayView.setCorrectionQuaternion(new float[]{0f, 0f, 0f, 1f});
             getSharedPreferences("solar_calibration", MODE_PRIVATE).edit().clear().apply();
             gyroAnchoredTracking = false;
+            directionLockNeedsRefresh = true;
             stableSinceNs = 0L;
             calibrationBaseRotation = null;
             gameBaseRotation = null;
@@ -384,6 +387,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         calibrationBaseRotation = null;
         gameBaseRotation = null;
         gyroAnchoredTracking = false;
+        directionLockNeedsRefresh = true;
         stableSinceNs = 0L;
         latestCameraFrameTimestampNs = 0L;
         syncToNow();
@@ -410,6 +414,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         clockHandler.removeCallbacks(orientationTicker);
         orientationSamples.clear();
         gyroAnchoredTracking = false;
+        directionLockNeedsRefresh = true;
         stableSinceNs = 0L;
         calibrationBaseRotation = null;
         gameBaseRotation = null;
@@ -608,11 +613,16 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                     + event.values[1] * event.values[1] + event.values[2] * event.values[2]);
             if (angularSpeed <= STABLE_GYRO_THRESHOLD_RAD_S) {
                 if (stableSinceNs == 0L) stableSinceNs = event.timestamp;
-                if (!gyroAnchoredTracking && event.timestamp - stableSinceNs >= STABLE_LOCK_DURATION_NS) {
+                if (directionLockNeedsRefresh
+                        && event.timestamp - stableSinceNs >= STABLE_LOCK_DURATION_NS) {
                     lockCurrentDirectionToGyroscope();
                 }
             } else {
                 stableSinceNs = 0L;
+                if (!overlayView.hasCorrection() && !directionLockNeedsRefresh) {
+                    directionLockNeedsRefresh = true;
+                    updateStatus();
+                }
             }
         }
     }
@@ -622,6 +632,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         calibrationBaseRotation = latestAbsoluteRotation.clone();
         gameBaseRotation = latestGameRotation.clone();
         gyroAnchoredTracking = true;
+        directionLockNeedsRefresh = false;
         stableSinceNs = 0L;
         orientationSamples.clear();
         overlayView.setOrientation(calibrationBaseRotation);
@@ -657,8 +668,9 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         String trackingText;
         if (rotationSensor == null) trackingText = "无法锁定方向";
         else if (gameRotationSensor == null || gyroscopeSensor == null) trackingText = "实时指南针模式";
-        else if (gyroAnchoredTracking) trackingText = "方向已锁定";
-        else trackingText = "请保持静止，等待锁向";
+        else if (!gyroAnchoredTracking) trackingText = "请保持静止，等待锁向";
+        else if (directionLockNeedsRefresh) trackingText = "请保持静止，正在重锁";
+        else trackingText = "方向已锁定";
         statusView.setText("日迹 AR  ·  黄色曲线为太阳轨迹\n"
                 + locationText + "  ·  " + sensorText + "  ·  " + trackingText);
     }
