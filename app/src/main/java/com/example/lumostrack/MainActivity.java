@@ -6,7 +6,6 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
-import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.hardware.GeomagneticField;
 import android.hardware.Sensor;
@@ -64,7 +63,6 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
 
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
-    private CameraCharacteristics cameraCharacteristics;
     private HandlerThread cameraThread;
     private Handler cameraHandler;
     private long latestCameraFrameTimestampNs;
@@ -288,6 +286,8 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
             gyroAnchoredCalibration = false;
             calibrationBaseRotation = null;
             gameBaseRotation = null;
+            orientationSamples.clear();
+            if (latestAbsoluteRotation != null) overlayView.setOrientation(latestAbsoluteRotation);
             calibrationMode = false;
             calibrationButton.setText("太阳校准");
             calibrationStatusView.setText("校准：未设置");
@@ -456,7 +456,6 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                 }
             }
             if (selectedId == null || selected == null) return;
-            cameraCharacteristics = selected;
             configureCameraGeometry(texture, selected);
             manager.openCamera(selectedId, cameraCallback, cameraHandler);
         } catch (CameraAccessException | SecurityException e) {
@@ -481,24 +480,11 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
 
         android.util.SizeF sensorSize = characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
         float[] focalLengths = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
-        Rect activeArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
-        float[] intrinsics = characteristics.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION);
-        float previewRatio = preview.getWidth() / (float) preview.getHeight();
-        if (activeArray != null && intrinsics != null && intrinsics.length >= 4) {
-            float cropWidth = activeArray.width();
-            float cropHeight = activeArray.height();
-            if (cropWidth / cropHeight > previewRatio) cropWidth = cropHeight * previewRatio;
-            else cropHeight = cropWidth / previewRatio;
-            float sensorFovX = (float) Math.toDegrees(2 * Math.atan(cropWidth / (2 * intrinsics[0])));
-            float sensorFovY = (float) Math.toDegrees(2 * Math.atan(cropHeight / (2 * intrinsics[1])));
-            overlayView.setFieldOfView(sensorFovY, sensorFovX);
-        } else if (sensorSize != null && focalLengths != null && focalLengths.length > 0) {
-            float cropWidth = sensorSize.getWidth();
-            float cropHeight = sensorSize.getHeight();
-            if (cropWidth / cropHeight > previewRatio) cropWidth = cropHeight * previewRatio;
-            else cropHeight = cropWidth / previewRatio;
-            float sensorFovX = (float) Math.toDegrees(2 * Math.atan(cropWidth / (2 * focalLengths[0])));
-            float sensorFovY = (float) Math.toDegrees(2 * Math.atan(cropHeight / (2 * focalLengths[0])));
+        if (sensorSize != null && focalLengths != null && focalLengths.length > 0) {
+            float sensorFovX = (float) Math.toDegrees(
+                    2 * Math.atan(sensorSize.getWidth() / (2 * focalLengths[0])));
+            float sensorFovY = (float) Math.toDegrees(
+                    2 * Math.atan(sensorSize.getHeight() / (2 * focalLengths[0])));
             overlayView.setFieldOfView(sensorFovY, sensorFovX);
         }
     }
@@ -528,29 +514,6 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
             CaptureRequest.Builder request = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
             request.addTarget(surface);
             request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-            if (android.os.Build.VERSION.SDK_INT >= 28) {
-                int[] distortionModes = cameraCharacteristics == null ? null
-                        : cameraCharacteristics.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES);
-                if (contains(distortionModes, CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)) {
-                    request.set(CaptureRequest.DISTORTION_CORRECTION_MODE,
-                            CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY);
-                }
-            }
-            int[] videoStabilizationModes = cameraCharacteristics == null ? null
-                    : cameraCharacteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
-            if (contains(videoStabilizationModes, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)) {
-                request.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
-            }
-            int[] opticalStabilizationModes = cameraCharacteristics == null ? null
-                    : cameraCharacteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
-            if (contains(opticalStabilizationModes, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)) {
-                request.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF);
-            }
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                request.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f);
-            }
             cameraDevice.createCaptureSession(Collections.singletonList(surface),
                     new CameraCaptureSession.StateCallback() {
                         @Override public void onConfigured(CameraCaptureSession session) {
@@ -661,12 +624,6 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    private static boolean contains(int[] values, int target) {
-        if (values == null) return false;
-        for (int value : values) if (value == target) return true;
-        return false;
     }
 
     private static float[] transpose3x3(float[] matrix) {

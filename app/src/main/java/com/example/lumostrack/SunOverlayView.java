@@ -246,7 +246,8 @@ public class SunOverlayView extends View {
     }
 
     private PointF project(SunCalculator.Position position) {
-        float[] world = rotateByInverseQuaternion(worldVector(position), correctionQuaternion);
+        float[] world = worldVector(position);
+        if (hasCorrection()) world = rotateByInverseQuaternion(world, correctionQuaternion);
         float east = world[0];
         float north = world[1];
         float up = world[2];
