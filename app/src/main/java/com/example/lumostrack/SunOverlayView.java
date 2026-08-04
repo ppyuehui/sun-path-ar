@@ -39,6 +39,9 @@ public class SunOverlayView extends View {
     private long selectedTime = System.currentTimeMillis();
     private float horizontalFovDeg = 62f;
     private float verticalFovDeg = 48f;
+    // Tangent-space offsets absorb a phone's fixed compass/optical boresight error.
+    private float calibrationX;
+    private float calibrationY;
     private boolean hasOrientation;
 
     public SunOverlayView(Context context) {
@@ -105,6 +108,29 @@ public class SunOverlayView extends View {
         if (horizontal > 20 && horizontal < 140) horizontalFovDeg = horizontal;
         if (vertical > 15 && vertical < 120) verticalFovDeg = vertical;
         invalidate();
+    }
+
+    public void setCalibration(float horizontalTangentOffset, float verticalTangentOffset) {
+        calibrationX = horizontalTangentOffset;
+        calibrationY = verticalTangentOffset;
+        invalidate();
+    }
+
+    public float[] getCalibration() {
+        return new float[]{calibrationX, calibrationY};
+    }
+
+    /** Returns tangent-space offsets that place the selected sun at the center crosshair. */
+    public float[] calibrateSelectedSunToCenter() {
+        SunCalculator.Position selected = SunCalculator.position(selectedTime, latitude, longitude);
+        PointF raw = project(selected, 0f, 0f);
+        if (raw == null || !isOnScreen(raw, -dp(30))) return null;
+        float fx = (float) (getWidth() / (2.0 * Math.tan(Math.toRadians(horizontalFovDeg / 2.0))));
+        float fy = (float) (getHeight() / (2.0 * Math.tan(Math.toRadians(verticalFovDeg / 2.0))));
+        calibrationX = (getWidth() / 2f - raw.x) / fx;
+        calibrationY = (raw.y - getHeight() / 2f) / fy;
+        invalidate();
+        return getCalibration();
     }
 
     @Override
@@ -211,6 +237,10 @@ public class SunOverlayView extends View {
     }
 
     private PointF project(SunCalculator.Position position) {
+        return project(position, calibrationX, calibrationY);
+    }
+
+    private PointF project(SunCalculator.Position position, float offsetX, float offsetY) {
         double magneticAzimuth = Math.toRadians(position.azimuthDeg - declinationDeg);
         double altitude = Math.toRadians(position.altitudeDeg);
         float east = (float) (Math.cos(altitude) * Math.sin(magneticAzimuth));
@@ -225,8 +255,8 @@ public class SunOverlayView extends View {
 
         float fx = (float) (getWidth() / (2.0 * Math.tan(Math.toRadians(horizontalFovDeg / 2.0))));
         float fy = (float) (getHeight() / (2.0 * Math.tan(Math.toRadians(verticalFovDeg / 2.0))));
-        return new PointF(getWidth() / 2f + fx * deviceX / depth,
-                getHeight() / 2f - fy * deviceY / depth);
+        return new PointF(getWidth() / 2f + fx * (deviceX / depth + offsetX),
+                getHeight() / 2f - fy * (deviceY / depth + offsetY));
     }
 
     private void drawDirectionHint(Canvas canvas, SunCalculator.Position position) {
