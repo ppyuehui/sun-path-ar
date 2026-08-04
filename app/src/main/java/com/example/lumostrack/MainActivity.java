@@ -71,7 +71,13 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
 
     private SensorManager sensorManager;
     private Sensor rotationSensor;
+    private Sensor gameRotationSensor;
     private final ArrayDeque<OrientationSample> orientationSamples = new ArrayDeque<>();
+    private float[] latestAbsoluteRotation;
+    private float[] latestGameRotation;
+    private float[] calibrationBaseRotation;
+    private float[] gameBaseRotation;
+    private boolean gyroAnchoredCalibration;
     private int compassAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE;
     private LocationManager locationManager;
     private boolean usingFallbackLocation = true;
@@ -125,18 +131,19 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
 
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         rotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+        gameRotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
 
         Calendar now = Calendar.getInstance();
         minuteOfDay = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE);
         buildInterface();
         SharedPreferences calibration = getSharedPreferences("solar_calibration", MODE_PRIVATE);
-        float savedCalibrationX = calibration.getFloat("x", 0f);
-        float savedCalibrationY = calibration.getFloat("y", 0f);
-        overlayView.setCalibration(savedCalibrationX, savedCalibrationY);
-        if (Math.abs(savedCalibrationX) > 0.0001f || Math.abs(savedCalibrationY) > 0.0001f) {
-            calibrationStatusView.setText(String.format(Locale.CHINA, "校准：水平 %.1f°  垂直 %.1f°",
-                    Math.toDegrees(Math.atan(savedCalibrationX)), Math.toDegrees(Math.atan(savedCalibrationY))));
+        if (calibration.getBoolean("quaternion", false)) {
+            float[] savedCorrection = new float[]{calibration.getFloat("qx", 0f),
+                    calibration.getFloat("qy", 0f), calibration.getFloat("qz", 0f),
+                    calibration.getFloat("qw", 1f)};
+            overlayView.setCorrectionQuaternion(savedCorrection);
+            calibrationStatusView.setText("校准：已保存");
         }
         syncToNow();
         updateStatus();
@@ -255,22 +262,32 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                 updateStatus();
                 return;
             }
-            float[] offsets = overlayView.calibrateSelectedSunToCenter();
-            if (offsets == null) {
-                Toast.makeText(this, "请先让太阳标记出现在画面内", Toast.LENGTH_SHORT).show();
+            float[] correction = overlayView.calibrateSelectedSunToCenter();
+            if (correction == null) {
+                Toast.makeText(this, "太阳需在地平线上方，且方向传感器已就绪", Toast.LENGTH_SHORT).show();
                 return;
             }
             getSharedPreferences("solar_calibration", MODE_PRIVATE).edit()
-                    .putFloat("x", offsets[0]).putFloat("y", offsets[1]).apply();
+                    .clear().putBoolean("quaternion", true)
+                    .putFloat("qx", correction[0]).putFloat("qy", correction[1])
+                    .putFloat("qz", correction[2]).putFloat("qw", correction[3]).apply();
+            if (latestGameRotation != null) {
+                calibrationBaseRotation = overlayView.getOrientationMatrix();
+                gameBaseRotation = latestGameRotation.clone();
+                gyroAnchoredCalibration = calibrationBaseRotation != null;
+                orientationSamples.clear();
+            }
             calibrationMode = false;
             calibrationButton.setText("太阳校准");
-            calibrationStatusView.setText(String.format(Locale.CHINA, "校准：水平 %.1f°  垂直 %.1f°",
-                    Math.toDegrees(Math.atan(offsets[0])), Math.toDegrees(Math.atan(offsets[1]))));
+            calibrationStatusView.setText(gyroAnchoredCalibration ? "校准：已锁定陀螺仪" : "校准：已保存");
             updateStatus();
         });
         resetCalibration.setOnClickListener(v -> {
-            overlayView.setCalibration(0f, 0f);
+            overlayView.setCorrectionQuaternion(new float[]{0f, 0f, 0f, 1f});
             getSharedPreferences("solar_calibration", MODE_PRIVATE).edit().clear().apply();
+            gyroAnchoredCalibration = false;
+            calibrationBaseRotation = null;
+            gameBaseRotation = null;
             calibrationMode = false;
             calibrationButton.setText("太阳校准");
             calibrationStatusView.setText("校准：未设置");
@@ -355,6 +372,11 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         clockHandler.removeCallbacks(clockTicker);
         clockHandler.removeCallbacks(orientationTicker);
         orientationSamples.clear();
+        latestAbsoluteRotation = null;
+        latestGameRotation = null;
+        calibrationBaseRotation = null;
+        gameBaseRotation = null;
+        gyroAnchoredCalibration = false;
         latestCameraFrameTimestampNs = 0L;
         syncToNow();
         clockHandler.postDelayed(clockTicker, 1000L);
@@ -362,6 +384,9 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         startCameraThread();
         if (rotationSensor != null) {
             sensorManager.registerListener(this, rotationSensor, SensorManager.SENSOR_DELAY_FASTEST);
+        }
+        if (gameRotationSensor != null) {
+            sensorManager.registerListener(this, gameRotationSensor, SensorManager.SENSOR_DELAY_FASTEST);
         }
         if (cameraView.isAvailable()) openCamera(cameraView.getSurfaceTexture());
         startLocationUpdates();
@@ -372,6 +397,9 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         clockHandler.removeCallbacks(clockTicker);
         clockHandler.removeCallbacks(orientationTicker);
         orientationSamples.clear();
+        gyroAnchoredCalibration = false;
+        calibrationBaseRotation = null;
+        gameBaseRotation = null;
         closeCamera();
         stopCameraThread();
         sensorManager.unregisterListener(this);
@@ -587,15 +615,29 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
 
     @Override
     public void onSensorChanged(SensorEvent event) {
-        if (event.sensor.getType() != Sensor.TYPE_ROTATION_VECTOR) return;
         float[] matrix = new float[9];
-        SensorManager.getRotationMatrixFromVector(matrix, event.values);
-        orientationSamples.addLast(new OrientationSample(event.timestamp, matrix));
+        if (event.sensor.getType() == Sensor.TYPE_ROTATION_VECTOR) {
+            SensorManager.getRotationMatrixFromVector(matrix, event.values);
+            latestAbsoluteRotation = matrix;
+            if (!gyroAnchoredCalibration) enqueueOrientation(event.timestamp, matrix);
+        } else if (event.sensor.getType() == Sensor.TYPE_GAME_ROTATION_VECTOR) {
+            SensorManager.getRotationMatrixFromVector(matrix, event.values);
+            latestGameRotation = matrix;
+            if (gyroAnchoredCalibration && calibrationBaseRotation != null && gameBaseRotation != null) {
+                float[] relative = multiply3x3(transpose3x3(gameBaseRotation), matrix);
+                enqueueOrientation(event.timestamp, multiply3x3(calibrationBaseRotation, relative));
+            }
+        }
+    }
+
+    private void enqueueOrientation(long timestamp, float[] matrix) {
+        orientationSamples.addLast(new OrientationSample(timestamp, matrix.clone()));
         while (orientationSamples.size() > 64) orientationSamples.removeFirst();
     }
 
     @Override
     public void onAccuracyChanged(Sensor sensor, int accuracy) {
+        if (sensor.getType() != Sensor.TYPE_ROTATION_VECTOR) return;
         compassAccuracy = accuracy;
         updateStatus();
     }
@@ -625,6 +667,23 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         if (values == null) return false;
         for (int value : values) if (value == target) return true;
         return false;
+    }
+
+    private static float[] transpose3x3(float[] matrix) {
+        return new float[]{matrix[0], matrix[3], matrix[6],
+                matrix[1], matrix[4], matrix[7], matrix[2], matrix[5], matrix[8]};
+    }
+
+    private static float[] multiply3x3(float[] a, float[] b) {
+        float[] result = new float[9];
+        for (int row = 0; row < 3; row++) {
+            for (int column = 0; column < 3; column++) {
+                result[row * 3 + column] = a[row * 3] * b[column]
+                        + a[row * 3 + 1] * b[3 + column]
+                        + a[row * 3 + 2] * b[6 + column];
+            }
+        }
+        return result;
     }
 
     private static final class OrientationSample {

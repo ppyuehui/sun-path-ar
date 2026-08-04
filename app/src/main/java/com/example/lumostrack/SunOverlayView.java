@@ -39,9 +39,8 @@ public class SunOverlayView extends View {
     private long selectedTime = System.currentTimeMillis();
     private float horizontalFovDeg = 62f;
     private float verticalFovDeg = 48f;
-    // Tangent-space offsets absorb a phone's fixed compass/optical boresight error.
-    private float calibrationX;
-    private float calibrationY;
+    // World-space correction for fixed compass and optical boresight error.
+    private final float[] correctionQuaternion = new float[]{0f, 0f, 0f, 1f};
     private boolean hasOrientation;
 
     public SunOverlayView(Context context) {
@@ -92,6 +91,10 @@ public class SunOverlayView extends View {
         invalidate();
     }
 
+    public float[] getOrientationMatrix() {
+        return hasOrientation ? rotation.clone() : null;
+    }
+
     public void setLocation(double latitude, double longitude, double declinationDeg) {
         this.latitude = latitude;
         this.longitude = longitude;
@@ -110,27 +113,33 @@ public class SunOverlayView extends View {
         invalidate();
     }
 
-    public void setCalibration(float horizontalTangentOffset, float verticalTangentOffset) {
-        calibrationX = horizontalTangentOffset;
-        calibrationY = verticalTangentOffset;
+    public void setCorrectionQuaternion(float[] quaternion) {
+        if (quaternion == null || quaternion.length < 4) return;
+        System.arraycopy(quaternion, 0, correctionQuaternion, 0, 4);
+        normalizeQuaternion(correctionQuaternion);
         invalidate();
     }
 
-    public float[] getCalibration() {
-        return new float[]{calibrationX, calibrationY};
+    public float[] getCorrectionQuaternion() {
+        return correctionQuaternion.clone();
     }
 
-    /** Returns tangent-space offsets that place the selected sun at the center crosshair. */
+    public boolean hasCorrection() {
+        return Math.abs(correctionQuaternion[0]) > 0.0001f
+                || Math.abs(correctionQuaternion[1]) > 0.0001f
+                || Math.abs(correctionQuaternion[2]) > 0.0001f;
+    }
+
+    /** Returns a world rotation that places the selected sun at the center crosshair. */
     public float[] calibrateSelectedSunToCenter() {
+        if (!hasOrientation) return null;
         SunCalculator.Position selected = SunCalculator.position(selectedTime, latitude, longitude);
-        PointF raw = project(selected, 0f, 0f);
-        if (raw == null || !isOnScreen(raw, -dp(30))) return null;
-        float fx = (float) (getWidth() / (2.0 * Math.tan(Math.toRadians(horizontalFovDeg / 2.0))));
-        float fy = (float) (getHeight() / (2.0 * Math.tan(Math.toRadians(verticalFovDeg / 2.0))));
-        calibrationX = (getWidth() / 2f - raw.x) / fx;
-        calibrationY = (raw.y - getHeight() / 2f) / fy;
+        if (selected.altitudeDeg < -2) return null;
+        float[] cameraCenterWorld = new float[]{-rotation[2], -rotation[5], -rotation[8]};
+        float[] correction = rotationBetween(cameraCenterWorld, worldVector(selected));
+        System.arraycopy(correction, 0, correctionQuaternion, 0, 4);
         invalidate();
-        return getCalibration();
+        return correction.clone();
     }
 
     @Override
@@ -237,15 +246,10 @@ public class SunOverlayView extends View {
     }
 
     private PointF project(SunCalculator.Position position) {
-        return project(position, calibrationX, calibrationY);
-    }
-
-    private PointF project(SunCalculator.Position position, float offsetX, float offsetY) {
-        double magneticAzimuth = Math.toRadians(position.azimuthDeg - declinationDeg);
-        double altitude = Math.toRadians(position.altitudeDeg);
-        float east = (float) (Math.cos(altitude) * Math.sin(magneticAzimuth));
-        float north = (float) (Math.cos(altitude) * Math.cos(magneticAzimuth));
-        float up = (float) Math.sin(altitude);
+        float[] world = rotateByInverseQuaternion(worldVector(position), correctionQuaternion);
+        float east = world[0];
+        float north = world[1];
+        float up = world[2];
 
         float deviceX = rotation[0] * east + rotation[3] * north + rotation[6] * up;
         float deviceY = rotation[1] * east + rotation[4] * north + rotation[7] * up;
@@ -255,8 +259,76 @@ public class SunOverlayView extends View {
 
         float fx = (float) (getWidth() / (2.0 * Math.tan(Math.toRadians(horizontalFovDeg / 2.0))));
         float fy = (float) (getHeight() / (2.0 * Math.tan(Math.toRadians(verticalFovDeg / 2.0))));
-        return new PointF(getWidth() / 2f + fx * (deviceX / depth + offsetX),
-                getHeight() / 2f - fy * (deviceY / depth + offsetY));
+        return new PointF(getWidth() / 2f + fx * deviceX / depth,
+                getHeight() / 2f - fy * deviceY / depth);
+    }
+
+    private float[] worldVector(SunCalculator.Position position) {
+        double magneticAzimuth = Math.toRadians(position.azimuthDeg - declinationDeg);
+        double altitude = Math.toRadians(position.altitudeDeg);
+        return new float[]{
+                (float) (Math.cos(altitude) * Math.sin(magneticAzimuth)),
+                (float) (Math.cos(altitude) * Math.cos(magneticAzimuth)),
+                (float) Math.sin(altitude)
+        };
+    }
+
+    private static float[] rotationBetween(float[] from, float[] to) {
+        normalizeVector(from);
+        normalizeVector(to);
+        float dot = Math.max(-1f, Math.min(1f,
+                from[0] * to[0] + from[1] * to[1] + from[2] * to[2]));
+        float[] cross = new float[]{from[1] * to[2] - from[2] * to[1],
+                from[2] * to[0] - from[0] * to[2], from[0] * to[1] - from[1] * to[0]};
+        if (dot < -0.9999f) {
+            float[] axis = Math.abs(from[0]) < 0.8f
+                    ? new float[]{0f, -from[2], from[1]}
+                    : new float[]{-from[2], 0f, from[0]};
+            normalizeVector(axis);
+            return new float[]{axis[0], axis[1], axis[2], 0f};
+        }
+        float scale = (float) Math.sqrt((1f + dot) * 2f);
+        if (scale < 0.0001f) return new float[]{0f, 0f, 0f, 1f};
+        float inverseScale = 1f / scale;
+        float[] q = new float[]{cross[0] * inverseScale, cross[1] * inverseScale,
+                cross[2] * inverseScale, scale * 0.5f};
+        normalizeQuaternion(q);
+        return q;
+    }
+
+    private static float[] rotateByInverseQuaternion(float[] vector, float[] q) {
+        float[] inverse = new float[]{-q[0], -q[1], -q[2], q[3]};
+        float[] first = quaternionMultiply(inverse, new float[]{vector[0], vector[1], vector[2], 0f});
+        float[] result = quaternionMultiply(first, q);
+        return new float[]{result[0], result[1], result[2]};
+    }
+
+    private static float[] quaternionMultiply(float[] a, float[] b) {
+        return new float[]{
+                a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+                a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+                a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+                a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]
+        };
+    }
+
+    private static void normalizeQuaternion(float[] quaternion) {
+        float norm = (float) Math.sqrt(quaternion[0] * quaternion[0]
+                + quaternion[1] * quaternion[1] + quaternion[2] * quaternion[2]
+                + quaternion[3] * quaternion[3]);
+        if (norm < 0.0001f) {
+            quaternion[0] = quaternion[1] = quaternion[2] = 0f;
+            quaternion[3] = 1f;
+            return;
+        }
+        for (int i = 0; i < 4; i++) quaternion[i] /= norm;
+    }
+
+    private static void normalizeVector(float[] vector) {
+        float norm = (float) Math.sqrt(vector[0] * vector[0]
+                + vector[1] * vector[1] + vector[2] * vector[2]);
+        if (norm < 0.0001f) return;
+        for (int i = 0; i < 3; i++) vector[i] /= norm;
     }
 
     private void drawDirectionHint(Canvas canvas, SunCalculator.Position position) {

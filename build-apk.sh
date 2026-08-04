@@ -35,8 +35,8 @@ mkdir -p "$BUILD_DIR/classes" "$BUILD_DIR/generated" "$BUILD_DIR/dex" \
     --java "$BUILD_DIR/generated" \
     --min-sdk-version 26 \
     --target-sdk-version 35 \
-    --version-code 4 \
-    --version-name 0.4.0 \
+    --version-code 5 \
+    --version-name 0.5.0 \
     "$BUILD_DIR/resources.zip"
 
 find "$PROJECT_DIR/app/src/main/java" "$BUILD_DIR/generated" -name '*.java' \
