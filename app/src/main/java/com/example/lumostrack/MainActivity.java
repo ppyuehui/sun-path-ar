@@ -71,6 +71,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
     private Sensor rotationSensor;
     private Sensor gameRotationSensor;
     private Sensor gyroscopeSensor;
+    private Sensor magneticFieldSensor;
     private final ArrayDeque<OrientationSample> orientationSamples = new ArrayDeque<>();
     private float[] latestAbsoluteRotation;
     private float[] latestGameRotation;
@@ -81,7 +82,15 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
     private long stableSinceNs;
     private static final long STABLE_LOCK_DURATION_NS = 1_000_000_000L;
     private static final float STABLE_GYRO_THRESHOLD_RAD_S = 0.06f;
-    private int compassAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE;
+    private float expectedFieldStrengthUt = 50f;
+    private float expectedInclinationDeg = 45f;
+    private float smoothedFieldStrengthUt;
+    private float smoothedFieldDeviationUt;
+    private float magneticQuality;
+    private float lockedMagneticQuality;
+    private boolean hasMagneticReading;
+    private int magneticAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE;
+    private int lastMagneticConfidenceLevel = -1;
     private LocationManager locationManager;
     private boolean usingFallbackLocation = true;
     private double latitude = 31.2304;
@@ -136,7 +145,9 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         rotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
         gameRotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
         gyroscopeSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+        magneticFieldSensor = sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD);
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+        updateExpectedGeomagneticField();
 
         Calendar now = Calendar.getInstance();
         minuteOfDay = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE);
@@ -293,6 +304,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
             getSharedPreferences("solar_calibration", MODE_PRIVATE).edit().clear().apply();
             gyroAnchoredTracking = false;
             directionLockNeedsRefresh = true;
+            lockedMagneticQuality = 0f;
             stableSinceNs = 0L;
             calibrationBaseRotation = null;
             gameBaseRotation = null;
@@ -388,6 +400,12 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         gameBaseRotation = null;
         gyroAnchoredTracking = false;
         directionLockNeedsRefresh = true;
+        lockedMagneticQuality = 0f;
+        hasMagneticReading = false;
+        smoothedFieldStrengthUt = 0f;
+        smoothedFieldDeviationUt = 0f;
+        magneticQuality = 0f;
+        lastMagneticConfidenceLevel = -1;
         stableSinceNs = 0L;
         latestCameraFrameTimestampNs = 0L;
         syncToNow();
@@ -403,6 +421,9 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         if (gyroscopeSensor != null) {
             sensorManager.registerListener(this, gyroscopeSensor, SensorManager.SENSOR_DELAY_GAME);
         }
+        if (magneticFieldSensor != null) {
+            sensorManager.registerListener(this, magneticFieldSensor, SensorManager.SENSOR_DELAY_GAME);
+        }
         if (cameraView.isAvailable()) openCamera(cameraView.getSurfaceTexture());
         startLocationUpdates();
         updateStatus();
@@ -415,6 +436,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         orientationSamples.clear();
         gyroAnchoredTracking = false;
         directionLockNeedsRefresh = true;
+        lockedMagneticQuality = 0f;
         stableSinceNs = 0L;
         calibrationBaseRotation = null;
         gameBaseRotation = null;
@@ -581,12 +603,18 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         latitude = location.getLatitude();
         longitude = location.getLongitude();
         altitudeMeters = location.hasAltitude() ? (float) location.getAltitude() : 0f;
-        GeomagneticField field = new GeomagneticField((float) latitude, (float) longitude,
-                altitudeMeters, System.currentTimeMillis());
-        declinationDegrees = field.getDeclination();
+        updateExpectedGeomagneticField();
         usingFallbackLocation = false;
         overlayView.setLocation(latitude, longitude, declinationDegrees);
         updateStatus();
+    }
+
+    private void updateExpectedGeomagneticField() {
+        GeomagneticField field = new GeomagneticField((float) latitude, (float) longitude,
+                altitudeMeters, System.currentTimeMillis());
+        declinationDegrees = field.getDeclination();
+        expectedFieldStrengthUt = field.getFieldStrength() / 1000f;
+        expectedInclinationDeg = field.getInclination();
     }
 
     @Override public void onLocationChanged(Location location) { applyLocation(location); }
@@ -615,7 +643,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                 if (stableSinceNs == 0L) stableSinceNs = event.timestamp;
                 if (directionLockNeedsRefresh
                         && event.timestamp - stableSinceNs >= STABLE_LOCK_DURATION_NS) {
-                    lockCurrentDirectionToGyroscope();
+                    refreshDirectionLock();
                 }
             } else {
                 stableSinceNs = 0L;
@@ -624,7 +652,69 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                     updateStatus();
                 }
             }
+        } else if (event.sensor.getType() == Sensor.TYPE_MAGNETIC_FIELD) {
+            updateMagneticQuality(event.values);
         }
+    }
+
+    private void updateMagneticQuality(float[] magnetic) {
+        float strength = (float) Math.sqrt(magnetic[0] * magnetic[0]
+                + magnetic[1] * magnetic[1] + magnetic[2] * magnetic[2]);
+        if (!hasMagneticReading) {
+            smoothedFieldStrengthUt = strength;
+            hasMagneticReading = true;
+        } else {
+            smoothedFieldStrengthUt += 0.08f * (strength - smoothedFieldStrengthUt);
+        }
+        smoothedFieldDeviationUt += 0.08f
+                * (Math.abs(strength - smoothedFieldStrengthUt) - smoothedFieldDeviationUt);
+
+        float strengthError = Math.abs(smoothedFieldStrengthUt - expectedFieldStrengthUt)
+                / Math.max(20f, expectedFieldStrengthUt);
+        float strengthScore = clamp01(1f - strengthError / 0.45f);
+        float stabilityScore = clamp01(1f - smoothedFieldDeviationUt / 7f);
+        float inclinationScore = 0.5f;
+        if (latestAbsoluteRotation != null) {
+            float worldX = latestAbsoluteRotation[0] * magnetic[0]
+                    + latestAbsoluteRotation[1] * magnetic[1]
+                    + latestAbsoluteRotation[2] * magnetic[2];
+            float worldY = latestAbsoluteRotation[3] * magnetic[0]
+                    + latestAbsoluteRotation[4] * magnetic[1]
+                    + latestAbsoluteRotation[5] * magnetic[2];
+            float worldZ = latestAbsoluteRotation[6] * magnetic[0]
+                    + latestAbsoluteRotation[7] * magnetic[1]
+                    + latestAbsoluteRotation[8] * magnetic[2];
+            float measuredInclination = (float) Math.toDegrees(
+                    Math.atan2(-worldZ, Math.sqrt(worldX * worldX + worldY * worldY)));
+            inclinationScore = clamp01(1f
+                    - Math.abs(measuredInclination - expectedInclinationDeg) / 35f);
+        }
+        float accuracyScore;
+        if (magneticAccuracy >= SensorManager.SENSOR_STATUS_ACCURACY_HIGH) accuracyScore = 1f;
+        else if (magneticAccuracy == SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM) accuracyScore = 0.95f;
+        else if (magneticAccuracy == SensorManager.SENSOR_STATUS_ACCURACY_LOW) accuracyScore = 0.85f;
+        else accuracyScore = 0.75f;
+        magneticQuality = (0.45f * strengthScore + 0.30f * inclinationScore
+                + 0.25f * stabilityScore) * accuracyScore;
+
+        int confidenceLevel = magneticConfidenceLevel();
+        if (confidenceLevel != lastMagneticConfidenceLevel) {
+            lastMagneticConfidenceLevel = confidenceLevel;
+            updateStatus();
+        }
+    }
+
+    private void refreshDirectionLock() {
+        boolean initialLock = !gyroAnchoredTracking;
+        boolean trustworthy = magneticQuality >= 0.68f;
+        boolean clearlyBetter = magneticQuality >= lockedMagneticQuality + 0.12f;
+        if (initialLock || trustworthy || clearlyBetter) {
+            lockCurrentDirectionToGyroscope();
+            return;
+        }
+        directionLockNeedsRefresh = false;
+        stableSinceNs = 0L;
+        updateStatus();
     }
 
     private void lockCurrentDirectionToGyroscope() {
@@ -633,6 +723,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         gameBaseRotation = latestGameRotation.clone();
         gyroAnchoredTracking = true;
         directionLockNeedsRefresh = false;
+        lockedMagneticQuality = magneticQuality;
         stableSinceNs = 0L;
         orientationSamples.clear();
         overlayView.setOrientation(calibrationBaseRotation);
@@ -646,8 +737,8 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
 
     @Override
     public void onAccuracyChanged(Sensor sensor, int accuracy) {
-        if (sensor.getType() != Sensor.TYPE_ROTATION_VECTOR) return;
-        compassAccuracy = accuracy;
+        if (sensor.getType() != Sensor.TYPE_MAGNETIC_FIELD) return;
+        magneticAccuracy = accuracy;
         updateStatus();
     }
 
@@ -662,9 +753,8 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
                 : String.format(Locale.CHINA, "位置：%.4f, %.4f", latitude, longitude);
         String sensorText;
         if (rotationSensor == null) sensorText = "方向传感器：不可用";
-        else if (compassAccuracy <= SensorManager.SENSOR_STATUS_ACCURACY_LOW) sensorText = "指南针精度低，请画 8 字校准";
-        else if (compassAccuracy == SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM) sensorText = "指南针精度：中";
-        else sensorText = "指南针精度：高";
+        else if (magneticFieldSensor == null) sensorText = "磁场传感器：不可用";
+        else sensorText = "室内方向可信度：" + magneticConfidenceText();
         String trackingText;
         if (rotationSensor == null) trackingText = "无法锁定方向";
         else if (gameRotationSensor == null || gyroscopeSensor == null) trackingText = "实时指南针模式";
@@ -673,6 +763,25 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         else trackingText = "方向已锁定";
         statusView.setText("日迹 AR  ·  黄色曲线为太阳轨迹\n"
                 + locationText + "  ·  " + sensorText + "  ·  " + trackingText);
+    }
+
+    private int magneticConfidenceLevel() {
+        if (!hasMagneticReading) return 0;
+        if (magneticQuality >= 0.68f) return 3;
+        if (magneticQuality >= 0.42f) return 2;
+        return 1;
+    }
+
+    private String magneticConfidenceText() {
+        int level = magneticConfidenceLevel();
+        if (level == 3) return "高";
+        if (level == 2) return "一般";
+        if (level == 1) return "低（有磁场干扰）";
+        return "检测中";
+    }
+
+    private static float clamp01(float value) {
+        return Math.max(0f, Math.min(1f, value));
     }
 
     private int dp(int value) {
