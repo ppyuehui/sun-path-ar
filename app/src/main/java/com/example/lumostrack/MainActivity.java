@@ -56,10 +56,13 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
     private SunOverlayView overlayView;
     private TextView statusView;
     private TextView dateView;
+    private TextView dateOffsetView;
     private TextView timeView;
     private TextView calibrationStatusView;
     private Button calibrationButton;
+    private SeekBar dateSeek;
     private SeekBar timeSeek;
+    private static final int DATE_SLIDER_RANGE_DAYS = 365;
 
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
@@ -210,6 +213,19 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         dateRow.addView(next, new LinearLayout.LayoutParams(dp(48), dp(42)));
         controls.addView(dateRow);
 
+        LinearLayout dateSeekRow = new LinearLayout(this);
+        dateSeekRow.setOrientation(LinearLayout.HORIZONTAL);
+        dateSeekRow.setGravity(Gravity.CENTER_VERTICAL);
+        dateSeek = new SeekBar(this);
+        dateSeek.setMax(DATE_SLIDER_RANGE_DAYS * 2);
+        dateSeek.setProgress(DATE_SLIDER_RANGE_DAYS);
+        dateSeek.setContentDescription("日期滑块");
+        dateOffsetView = makeLabel(14, Gravity.END | Gravity.CENTER_VERTICAL);
+        dateOffsetView.setText("今天");
+        dateSeekRow.addView(dateSeek, new LinearLayout.LayoutParams(0, dp(44), 1));
+        dateSeekRow.addView(dateOffsetView, new LinearLayout.LayoutParams(dp(88), dp(44)));
+        controls.addView(dateSeekRow);
+
         LinearLayout calibrationRow = new LinearLayout(this);
         calibrationRow.setOrientation(LinearLayout.HORIZONTAL);
         calibrationRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -240,23 +256,26 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         root.addView(controls, controlsParams);
         setContentView(root);
 
-        previous.setOnClickListener(v -> {
-            liveMode = false;
-            clockHandler.removeCallbacks(clockTicker);
-            dateOffsetDays--;
-            updateSelectedTime();
-        });
-        next.setOnClickListener(v -> {
-            liveMode = false;
-            clockHandler.removeCallbacks(clockTicker);
-            dateOffsetDays++;
-            updateSelectedTime();
-        });
+        previous.setOnClickListener(v -> offsetDateBy(-1));
+        next.setOnClickListener(v -> offsetDateBy(1));
         today.setOnClickListener(v -> {
             liveMode = true;
             clockHandler.removeCallbacks(clockTicker);
             syncToNow();
             clockHandler.postDelayed(clockTicker, 1000L);
+        });
+        dateSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                int offset = progress - DATE_SLIDER_RANGE_DAYS;
+                if (dateOffsetDays == offset) return;
+                dateOffsetDays = offset;
+                liveMode = false;
+                clockHandler.removeCallbacks(clockTicker);
+                updateSelectedTime();
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
         });
         timeSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
@@ -337,6 +356,31 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         return button;
     }
 
+    private void offsetDateBy(int delta) {
+        int offset = Math.max(-DATE_SLIDER_RANGE_DAYS,
+                Math.min(DATE_SLIDER_RANGE_DAYS, dateOffsetDays + delta));
+        if (offset == dateOffsetDays) return;
+        dateOffsetDays = offset;
+        liveMode = false;
+        clockHandler.removeCallbacks(clockTicker);
+        updateSelectedTime();
+    }
+
+    private void syncDateSeek() {
+        if (dateSeek == null) return;
+        int target = dateOffsetDays + DATE_SLIDER_RANGE_DAYS;
+        if (dateSeek.getProgress() != target) dateSeek.setProgress(target);
+    }
+
+    private String dateOffsetLabel(int offset) {
+        if (offset == 0) return "今天";
+        if (offset == 1) return "明天";
+        if (offset == -1) return "昨天";
+        if (offset == 2) return "后天";
+        if (offset == -2) return "前天";
+        return offset > 0 ? offset + "天后" : (-offset) + "天前";
+    }
+
     private void updateSelectedTime() {
         Calendar calendar = Calendar.getInstance();
         calendar.add(Calendar.DAY_OF_YEAR, dateOffsetDays);
@@ -347,6 +391,8 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         long selected = calendar.getTimeInMillis();
         overlayView.setSelectedTime(selected);
         dateView.setText(new SimpleDateFormat("M月d日  EEE", Locale.CHINA).format(new Date(selected)));
+        dateOffsetView.setText(dateOffsetLabel(dateOffsetDays));
+        syncDateSeek();
         timeView.setText(String.format(Locale.CHINA, "%02d:%02d\n规划",
                 minuteOfDay / 60, minuteOfDay % 60));
     }
@@ -358,6 +404,8 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         if (timeSeek != null && timeSeek.getProgress() != minuteOfDay) {
             timeSeek.setProgress(minuteOfDay);
         }
+        syncDateSeek();
+        if (dateOffsetView != null) dateOffsetView.setText(dateOffsetLabel(0));
         long currentTime = now.getTimeInMillis();
         overlayView.setSelectedTime(currentTime);
         dateView.setText(new SimpleDateFormat("M月d日  EEE", Locale.CHINA).format(new Date(currentTime)));
