@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -44,3 +47,17 @@ jobs:
           name: SunPathAR-debug-apk
           path: dist/SunPathAR-debug.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(sed -nE "s/.*versionName[[:space:]]+'([^']+)'.*/\1/p" app/build.gradle | head -n1)
+          TAG="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" dist/SunPathAR-debug.apk \
+            --target "$GITHUB_SHA" \
+            --title "日迹 AR ${VERSION} build.${GITHUB_RUN_NUMBER}" \
+            --notes "自动构建：GitHub Actions 运行 #${GITHUB_RUN_NUMBER}
+          提交：${GITHUB_SHA}
+          安装包：SunPathAR-debug.apk（调试签名）"
