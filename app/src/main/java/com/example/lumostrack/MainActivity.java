@@ -62,7 +62,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
     private Button calibrationButton;
     private SeekBar dateSeek;
     private SeekBar timeSeek;
-    private static final int DATE_SLIDER_RANGE_DAYS = 365;
+    private static final int DATE_SLIDER_RANGE_DAYS = 365; // 从今天起可查看未来一年
 
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
@@ -217,8 +217,8 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         dateSeekRow.setOrientation(LinearLayout.HORIZONTAL);
         dateSeekRow.setGravity(Gravity.CENTER_VERTICAL);
         dateSeek = new SeekBar(this);
-        dateSeek.setMax(DATE_SLIDER_RANGE_DAYS * 2);
-        dateSeek.setProgress(DATE_SLIDER_RANGE_DAYS);
+        dateSeek.setMax(DATE_SLIDER_RANGE_DAYS);
+        dateSeek.setProgress(0);
         dateSeek.setContentDescription("日期滑块");
         dateOffsetView = makeLabel(14, Gravity.END | Gravity.CENTER_VERTICAL);
         dateOffsetView.setText("今天");
@@ -267,7 +267,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
         dateSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 if (!fromUser) return;
-                int offset = progress - DATE_SLIDER_RANGE_DAYS;
+                int offset = progress;
                 if (dateOffsetDays == offset) return;
                 dateOffsetDays = offset;
                 liveMode = false;
@@ -357,7 +357,7 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
     }
 
     private void offsetDateBy(int delta) {
-        int offset = Math.max(-DATE_SLIDER_RANGE_DAYS,
+        int offset = Math.max(0,
                 Math.min(DATE_SLIDER_RANGE_DAYS, dateOffsetDays + delta));
         if (offset == dateOffsetDays) return;
         dateOffsetDays = offset;
@@ -368,17 +368,15 @@ public class MainActivity extends Activity implements SensorEventListener, Locat
 
     private void syncDateSeek() {
         if (dateSeek == null) return;
-        int target = dateOffsetDays + DATE_SLIDER_RANGE_DAYS;
+        int target = dateOffsetDays;
         if (dateSeek.getProgress() != target) dateSeek.setProgress(target);
     }
 
     private String dateOffsetLabel(int offset) {
-        if (offset == 0) return "今天";
+        if (offset <= 0) return "今天";
         if (offset == 1) return "明天";
-        if (offset == -1) return "昨天";
         if (offset == 2) return "后天";
-        if (offset == -2) return "前天";
-        return offset > 0 ? offset + "天后" : (-offset) + "天前";
+        return offset + "天后";
     }
 
     private void updateSelectedTime() {
